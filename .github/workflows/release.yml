@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'VERSION'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read and validate VERSION
+        id: version
+        shell: pwsh
+        run: |
+          $ver = (Get-Content -Path VERSION -Raw).Trim()
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Error "Invalid VERSION '$ver'. Expected MAJOR.MINOR.PATCH (e.g. 1.2.1)."
+            exit 1
+          }
+          $tag = "v$ver"
+          Write-Output "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          git rev-parse -q --verify "refs/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Tag $tag already exists — skipping release."
+            Write-Output "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "Preparing release for $tag"
+            Write-Output "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Clone Microsoft Detours
+        if: steps.version.outputs.exists != 'true'
+        shell: pwsh
+        run: git clone --depth 1 https://github.com/microsoft/detours.git Detours
+
+      - name: Configure and build (Release x64)
+        if: steps.version.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          cmake -B build -A x64
+          cmake --build build --config Release
+
+      - name: Verify binary and version metadata
+        if: steps.version.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $exe = "bin/IRPatcher.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected binary not found at $exe"
+            exit 1
+          }
+          $prodVer = (Get-Item $exe).VersionInfo.ProductVersion
+          $expected = "${{ steps.version.outputs.version }}"
+          if ($prodVer -ne $expected) {
+            Write-Error "Embedded ProductVersion '$prodVer' does not match VERSION '$expected'"
+            exit 1
+          }
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash
+          Write-Host "Verified $exe (v$prodVer, SHA256: $hash)"
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.exists != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $body = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" `
+            -f tag_name="$tag" `
+            -f target_commitish="$env:GITHUB_SHA" `
+            --jq '.body'
+
+          @(
+            "## IRPatcher $tag"
+            ""
+            $body
+            ""
+            "> ⚠️ For capturing your own gameplay only. We do not condone piracy or DRM bypass."
+          ) | Set-Content -Path release_notes.md -Encoding utf8
+
+          gh release create "$tag" bin/IRPatcher.exe `
+            --title "IRPatcher $tag" `
+            --target "$env:GITHUB_SHA" `
+            --notes-file release_notes.md

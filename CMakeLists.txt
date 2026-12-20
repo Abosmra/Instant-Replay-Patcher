@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(InstantReplayPatcher VERSION 1.2.0 LANGUAGES C CXX RC)
+
+# Single source of truth for the application version
+set(IRP_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${IRP_VERSION_FILE}")
+file(READ "${IRP_VERSION_FILE}" IRP_VERSION_RAW)
+string(STRIP "${IRP_VERSION_RAW}" IRP_VERSION)
+if(NOT IRP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "Invalid VERSION file contents '${IRP_VERSION}'. Expected MAJOR.MINOR.PATCH (e.g. 1.2.0).")
+endif()
+
+project(InstantReplayPatcher VERSION ${IRP_VERSION} LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +54,7 @@ elseif(EXISTS "${DETOURS_DIR}/src/detours.cpp")
         "${DETOURS_DIR}/src/creatwth.cpp"
     )
     target_include_directories(detours PUBLIC "${DETOURS_DIR}/src")
+    target_compile_definitions(detours PRIVATE WIN32_LEAN_AND_MEAN)
 else()
     message(FATAL_ERROR "Microsoft Detours not found in Detours/. Please run: git clone https://github.com/microsoft/detours Detours")
 endif()
@@ -56,13 +67,20 @@ add_library(hook SHARED
 )
 target_link_libraries(hook PRIVATE
     detours
-    psapi
     user32
-    advapi32
 )
 set_target_properties(hook PROPERTIES
     PREFIX ""
     OUTPUT_NAME "hook"
+)
+
+option(IRP_PATCH_AFFINITY "Hook GetWindowDisplayAffinity" ON)
+option(IRP_PATCH_MODULES "Hook Module32First/Next" ON)
+option(IRP_PATCH_NVD3DUMX "Byte-patch nvd3dumx.dll" ON)
+target_compile_definitions(hook PRIVATE
+    IRP_PATCH_AFFINITY=$<BOOL:${IRP_PATCH_AFFINITY}>
+    IRP_PATCH_MODULES=$<BOOL:${IRP_PATCH_MODULES}>
+    IRP_PATCH_NVD3DUMX=$<BOOL:${IRP_PATCH_NVD3DUMX}>
 )
 
 # -----------------------------------------------------------------------------
@@ -90,6 +108,11 @@ add_executable(IRPatcher WIN32
 
 add_dependencies(IRPatcher hook)
 
+target_compile_definitions(IRPatcher PRIVATE
+    IRP_VERSION_STR="${PROJECT_VERSION}"
+    IRP_VERSION_TAG="v${PROJECT_VERSION}"
+)
+
 target_link_libraries(IRPatcher PRIVATE
     advapi32
     user32
@@ -101,10 +124,13 @@ target_link_libraries(IRPatcher PRIVATE
 )
 
 # Copy final artifacts to bin/ in project root for distribution
-add_custom_command(TARGET IRPatcher POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/bin"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:hook>" "${CMAKE_CURRENT_SOURCE_DIR}/bin/hook.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:IRPatcher>" "${CMAKE_CURRENT_SOURCE_DIR}/bin/IRPatcher.exe"
-    COMMENT "Copying compiled binaries to project bin/ directory"
-)
+option(IRP_COPY_TO_BIN "Copy binaries to the project bin/ directory" ON)
+if(IRP_COPY_TO_BIN)
+    add_custom_command(TARGET IRPatcher POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/bin"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:hook>" "${CMAKE_CURRENT_SOURCE_DIR}/bin/hook.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:IRPatcher>" "${CMAKE_CURRENT_SOURCE_DIR}/bin/IRPatcher.exe"
+        COMMENT "Copying compiled binaries to project bin/ directory"
+    )
+endif()
 

@@ -11,11 +11,11 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <string>
+#include <vector>
 #include "patcher.h"
-#include "gui.h"
 
 static constexpr DWORD kCmdTimeoutMs = 15'000;
 static constexpr DWORD kInjectTimeoutMs = 5'000;
@@ -24,25 +24,7 @@ static constexpr DWORD kStartupDelayMs = 3'000;
 static constexpr int kPollAttempts = 150;
 
 /* -----------------------------------------------------------------------
- * Admin check
- * --------------------------------------------------------------------- */
-static bool IsRunningAsAdmin()
-{
-  BOOL admin = FALSE;
-  PSID sid = nullptr;
-  SID_IDENTIFIER_AUTHORITY auth = SECURITY_NT_AUTHORITY;
-  if (AllocateAndInitializeSid(&auth, 2,
-                               SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
-                               0, 0, 0, 0, 0, 0, &sid))
-  {
-    CheckTokenMembership(nullptr, sid, &admin);
-    FreeSid(sid);
-  }
-  return admin == TRUE;
-}
-
-/* -----------------------------------------------------------------------
- * Task Scheduler / service helpers
+ * Task Scheduler helpers
  * --------------------------------------------------------------------- */
 static int RunCommand(const wchar_t *cmd)
 {
@@ -60,12 +42,17 @@ static int RunCommand(const wchar_t *cmd)
   GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
-  return (int)code;
+  return static_cast<int>(code);
 }
 
 bool IsInstalled()
 {
-  return GetFileAttributesW(L"C:\\Windows\\System32\\Tasks\\InstantReplayPatcher") != INVALID_FILE_ATTRIBUTES;
+  wchar_t winDir[MAX_PATH] = {};
+  if (!GetSystemWindowsDirectoryW(winDir, MAX_PATH))
+    return false;
+  wchar_t taskPath[MAX_PATH] = {};
+  swprintf_s(taskPath, L"%s\\System32\\Tasks\\InstantReplayPatcher", winDir);
+  return GetFileAttributesW(taskPath) != INVALID_FILE_ATTRIBUTES;
 }
 
 bool DoInstallRunKey()
@@ -92,6 +79,23 @@ bool DoUninstallRunKey()
 /* -----------------------------------------------------------------------
  * Extract hook.dll from resource to %TEMP%\ir_hook.dll
  * --------------------------------------------------------------------- */
+static void CleanupStaleHookDlls(const wchar_t *tmpDir)
+{
+  wchar_t pattern[MAX_PATH];
+  swprintf_s(pattern, L"%sir_hook_*.dll", tmpDir);
+  WIN32_FIND_DATAW fd;
+  HANDLE hFind = FindFirstFileW(pattern, &fd);
+  if (hFind == INVALID_HANDLE_VALUE)
+    return;
+  do
+  {
+    wchar_t oldPath[MAX_PATH];
+    swprintf_s(oldPath, L"%s%s", tmpDir, fd.cFileName);
+    DeleteFileW(oldPath); // Fails harmlessly if locked by a running process
+  } while (FindNextFileW(hFind, &fd));
+  FindClose(hFind);
+}
+
 std::wstring ExtractDll()
 {
   HRSRC hRes = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_HOOK_DLL), reinterpret_cast<LPCWSTR>(RT_RCDATA));
@@ -107,6 +111,8 @@ std::wstring ExtractDll()
 
   wchar_t tmp[MAX_PATH], path[MAX_PATH];
   GetTempPathW(MAX_PATH, tmp);
+  CleanupStaleHookDlls(tmp);
+
   swprintf_s(path, L"%sir_hook.dll", tmp);
   DeleteFileW(path);
 
@@ -138,54 +144,56 @@ std::wstring ExtractDll()
  * --------------------------------------------------------------------- */
 typedef LONG(WINAPI *NtQIP_t)(HANDLE, UINT, PVOID, ULONG, PULONG);
 
-static std::wstring ReadCmdLineFromHandle(HANDLE h)
+struct NtUnicodeString
 {
-  auto fn = reinterpret_cast<NtQIP_t>(
+  USHORT Length;
+  USHORT MaximumLength;
+  PWSTR Buffer;
+};
+
+static std::wstring GetProcCmdLine(DWORD pid)
+{
+  static const auto fn = reinterpret_cast<NtQIP_t>(
       GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
   if (!fn)
     return L"";
 
-  struct
-  {
-    PVOID r1, Peb, r2[2];
-    ULONG_PTR Pid;
-    PVOID r3;
-  } pbi = {};
-  if (fn(h, 0, &pbi, sizeof(pbi), nullptr) != 0)
-    return L"";
-
-  BYTE peb[0x100] = {};
-  SIZE_T rd = 0;
-  if (!ReadProcessMemory(h, pbi.Peb, peb, sizeof(peb), &rd))
-    return L"";
-
-  PVOID ppa = *reinterpret_cast<PVOID *>(peb + 0x20);
-  BYTE pp[0x200] = {};
-  if (!ReadProcessMemory(h, ppa, pp, sizeof(pp), &rd))
-    return L"";
-
-  USHORT len = *reinterpret_cast<USHORT *>(pp + 0x70);
-  PVOID buf = *reinterpret_cast<PVOID *>(pp + 0x78);
-  if (len == 0 || len >= 4096)
-    return L"";
-
-  std::wstring s(len / sizeof(wchar_t), L'\0');
-  if (!ReadProcessMemory(h, buf, static_cast<LPVOID>(const_cast<wchar_t *>(s.data())), len, &rd))
-    return L"";
-  return s;
-}
-
-static std::wstring GetProcCmdLine(DWORD pid)
-{
-  HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!h)
     return L"";
-  std::wstring result = ReadCmdLineFromHandle(h);
+
+  // ProcessCommandLineInformation (60) — available on Windows 8.1+, no PEB walking required
+  constexpr UINT kProcessCommandLineInformation = 60;
+  ULONG needed = 0;
+  fn(h, kProcessCommandLineInformation, nullptr, 0, &needed);
+
+  std::wstring result;
+  if (needed >= sizeof(NtUnicodeString) && needed <= 65536)
+  {
+    std::vector<BYTE> buf(needed);
+    if (fn(h, kProcessCommandLineInformation, buf.data(), needed, &needed) == 0)
+    {
+      const auto *us = reinterpret_cast<const NtUnicodeString *>(buf.data());
+      if (us->Buffer && us->Length > 0 && (us->Length % sizeof(wchar_t)) == 0)
+      {
+        const auto *bufStart = buf.data();
+        const auto *bufEnd = buf.data() + buf.size();
+        const auto *strStart = reinterpret_cast<const BYTE *>(us->Buffer);
+        if (strStart >= bufStart && strStart + us->Length <= bufEnd)
+          result.assign(us->Buffer, us->Length / sizeof(wchar_t));
+      }
+    }
+  }
+
   CloseHandle(h);
   return result;
 }
 
-static bool ProcessHasModule(DWORD pid, const wchar_t *modName)
+template <typename Pred>
+static bool FindModuleInProcess(DWORD pid, Pred pred,
+                                HMODULE *outMod = nullptr,
+                                wchar_t *outPath = nullptr,
+                                size_t outPathCount = 0)
 {
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
   if (snap == INVALID_HANDLE_VALUE)
@@ -196,8 +204,12 @@ static bool ProcessHasModule(DWORD pid, const wchar_t *modName)
   {
     do
     {
-      if (_wcsicmp(me.szModule, modName) == 0)
+      if (pred(me.szModule))
       {
+        if (outMod)
+          *outMod = me.hModule;
+        if (outPath && outPathCount > 0)
+          wcsncpy_s(outPath, outPathCount, me.szExePath, _TRUNCATE);
         found = true;
         break;
       }
@@ -207,30 +219,23 @@ static bool ProcessHasModule(DWORD pid, const wchar_t *modName)
   return found;
 }
 
-bool AnyNvContainerRunning()
+static bool IsHookModuleName(const wchar_t *name)
 {
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snap == INVALID_HANDLE_VALUE)
-    return false;
-  PROCESSENTRY32W pe = {sizeof(pe)};
-  bool found = false;
-  if (Process32FirstW(snap, &pe))
-  {
-    do
-    {
-      if (_wcsicmp(pe.szExeFile, L"nvcontainer.exe") == 0)
-      {
-        found = true;
-        break;
-      }
-    } while (Process32NextW(snap, &pe));
-  }
-  CloseHandle(snap);
-  return found;
+  return _wcsnicmp(name, L"ir_hook", 7) == 0 || _wcsicmp(name, L"hook.dll") == 0;
 }
 
-DWORD FindNvContainer()
+static bool IsShadowPlayModuleName(const wchar_t *name)
 {
+  return _wcsicmp(name, L"_nvspcaps64.dll") == 0 ||
+         _wcsicmp(name, L"capcore64.dll") == 0 ||
+         _wcsicmp(name, L"nvfp64.dll") == 0;
+}
+
+DWORD FindNvContainer(bool *anyRunning)
+{
+  if (anyRunning)
+    *anyRunning = false;
+
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snap == INVALID_HANDLE_VALUE)
     return 0;
@@ -245,7 +250,10 @@ DWORD FindNvContainer()
     {
       if (_wcsicmp(pe.szExeFile, L"nvcontainer.exe") == 0)
       {
-        // 1. Primary check: check command line for SPUser
+        if (anyRunning)
+          *anyRunning = true;
+
+        // 1. Primary check: command line contains SPUser
         std::wstring cmd = GetProcCmdLine(pe.th32ProcessID);
         if (!cmd.empty() && cmd.find(L"SPUser") != std::wstring::npos)
         {
@@ -253,10 +261,8 @@ DWORD FindNvContainer()
           break;
         }
 
-        // 2. Secondary check: check if it has ShadowPlay modules loaded
-        if (ProcessHasModule(pe.th32ProcessID, L"_nvspcaps64.dll") ||
-            ProcessHasModule(pe.th32ProcessID, L"capcore64.dll") ||
-            ProcessHasModule(pe.th32ProcessID, L"nvfp64.dll"))
+        // 2. Secondary check: ShadowPlay capture modules loaded
+        if (!fallbackPid && FindModuleInProcess(pe.th32ProcessID, IsShadowPlayModuleName))
         {
           fallbackPid = pe.th32ProcessID;
         }
@@ -285,25 +291,7 @@ bool IsPatchInMemory()
   DWORD pid = FindNvContainer();
   if (!pid)
     return false;
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-  if (snap == INVALID_HANDLE_VALUE)
-    return false;
-  MODULEENTRY32W me = {sizeof(me)};
-  bool found = false;
-  if (Module32FirstW(snap, &me))
-  {
-    do
-    {
-      if (_wcsnicmp(me.szModule, L"ir_hook", 7) == 0 ||
-          _wcsicmp(me.szModule, L"hook.dll") == 0)
-      {
-        found = true;
-        break;
-      }
-    } while (Module32NextW(snap, &me));
-  }
-  CloseHandle(snap);
-  return found;
+  return FindModuleInProcess(pid, IsHookModuleName);
 }
 
 /* -----------------------------------------------------------------------
@@ -351,41 +339,26 @@ bool DoInject(DWORD pid, const wchar_t *dll)
   }
 
   DWORD waitRes = WaitForSingleObject(ht, kInjectTimeoutMs);
-  DWORD code = 0;
-  GetExitCodeThread(ht, &code);
   CloseHandle(ht);
-  VirtualFreeEx(hp, remote, 0, MEM_RELEASE);
+
+  // Only free the remote path buffer if the thread actually finished;
+  // freeing after a timeout would cause LoadLibraryW to dereference freed memory.
+  if (waitRes == WAIT_OBJECT_0)
+    VirtualFreeEx(hp, remote, 0, MEM_RELEASE);
   CloseHandle(hp);
 
-  if (waitRes != WAIT_OBJECT_0 || code == 0)
+  if (waitRes != WAIT_OBJECT_0)
     return false;
 
+  // Do not check 32-bit GetExitCodeThread(ht) — 64-bit HMODULEs can have low 32 bits == 0.
   return IsPatchInMemory();
 }
 
 bool DoEject(DWORD pid)
 {
-  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-  if (snap == INVALID_HANDLE_VALUE)
-    return false;
-  MODULEENTRY32W me = {sizeof(me)};
   HMODULE hMod = nullptr;
   wchar_t loadedDllPath[MAX_PATH] = {};
-  if (Module32FirstW(snap, &me))
-  {
-    do
-    {
-      if (_wcsnicmp(me.szModule, L"ir_hook", 7) == 0 ||
-          _wcsicmp(me.szModule, L"hook.dll") == 0)
-      {
-        hMod = me.hModule;
-        wcsncpy_s(loadedDllPath, me.szExePath, _TRUNCATE);
-        break;
-      }
-    } while (Module32NextW(snap, &me));
-  }
-  CloseHandle(snap);
-  if (!hMod)
+  if (!FindModuleInProcess(pid, IsHookModuleName, &hMod, loadedDllPath, _countof(loadedDllPath)) || !hMod)
     return false;
 
   HANDLE hp = OpenProcess(
@@ -409,9 +382,10 @@ bool DoEject(DWORD pid)
     return false;
   }
 
-  WaitForSingleObject(ht, kInjectTimeoutMs);
+  DWORD waitRes = WaitForSingleObject(ht, kInjectTimeoutMs);
   DWORD code = 0;
-  GetExitCodeThread(ht, &code);
+  if (waitRes == WAIT_OBJECT_0)
+    GetExitCodeThread(ht, &code);
   CloseHandle(ht);
   CloseHandle(hp);
 
@@ -423,10 +397,9 @@ bool DoEject(DWORD pid)
   }
 
   if (loadedDllPath[0])
-  {
     DeleteFileW(loadedDllPath);
-  }
-  return code != 0 && !IsPatchInMemory();
+
+  return waitRes == WAIT_OBJECT_0 && code != 0 && !IsPatchInMemory();
 }
 
 static void EnableDebugPriv()
@@ -451,12 +424,15 @@ static int RunSilent()
   DWORD pid = WaitForNvContainer();
   if (!pid)
     return 1;
+  if (IsPatchInMemory())
+    return 0;
   Sleep(kStartupDelayMs);
+  if (IsPatchInMemory())
+    return 0;
   std::wstring dll = ExtractDll();
   if (dll.empty())
     return 1;
-  DoInject(pid, dll.c_str());
-  return 0;
+  return DoInject(pid, dll.c_str()) ? 0 : 1;
 }
 
 /* -----------------------------------------------------------------------
@@ -477,20 +453,25 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmd, int)
         ShowWindow(existing, SW_RESTORE);
       SetForegroundWindow(existing);
     }
-    CloseHandle(hMutex);
+    if (hMutex)
+      CloseHandle(hMutex);
     return 0;
   }
 
-  if (!IsRunningAsAdmin())
+  if (!IsUserAnAdmin())
   {
     MessageBoxW(nullptr,
                 L"This application requires administrator privileges.\n"
                 L"Right-click IRPatcher.exe and select \"Run as administrator\".",
                 L"Administrator Required", MB_OK | MB_ICONERROR);
+    if (hMutex)
+      CloseHandle(hMutex);
     return 1;
   }
 
   EnableDebugPriv();
   ShowDialog();
+  if (hMutex)
+    CloseHandle(hMutex);
   return 0;
 }

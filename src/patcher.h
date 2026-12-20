@@ -9,11 +9,11 @@
 
 bool IsInstalled();
 bool IsPatchInMemory();
-DWORD FindNvContainer();
-bool AnyNvContainerRunning();
+DWORD FindNvContainer(bool *anyRunning = nullptr);
 std::wstring ExtractDll();
 bool DoInject(DWORD pid, const wchar_t *dll);
 bool DoEject(DWORD pid);
 bool DoInstallRunKey();
 bool DoUninstallRunKey();
+void ShowDialog();
 

@@ -24,12 +24,14 @@ Injects a hook DLL into `nvcontainer.exe` to patch the checks that disable Insta
 
 Run `IRPatcher.exe` as **Administrator**.
 
-| Button | Effect |
+| Toggle | Effect |
 |--------|--------|
-| **Enable Fix** | Injects the patch for this session only — resets on reboot (shows *✓ Active* when active) |
-| **Disable Fix** | Turns off the fix and ejects the hook from memory |
-| **Enable Auto-Start** | Registers a scheduled task to silently auto-apply the patch on every login (shows *✓ Enabled*) |
-| **Disable** | Disables auto-start and removes the scheduled startup task |
+| **Current Session** | Turns the fix on or off for this session only — resets on reboot |
+| **Start with Windows** | Registers or removes a scheduled task to silently auto-apply the fix on every login |
+
+## Want to Ditch Instant Replay?
+
+If you'd rather move off NVIDIA Instant Replay altogether, check out [foss-clipping-setup](https://github.com/Abosmra/foss-clipping-setup) — a guide for setting up a free and open-source clipping alternative.
 
 ## Building
 
@@ -43,7 +45,13 @@ cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-This produces standalone, statically linked binaries in `bin/` (`IRPatcher.exe` with embedded `hook.dll`).
+This produces standalone, statically linked binaries in `bin/` (`IRPatcher.exe` with embedded `hook.dll`). The version is read from the root [`VERSION`](VERSION) file; updating `VERSION` on `main` automatically triggers the GitHub Actions release workflow.
+
+Optional CMake flags (all `ON` by default):
+- `-DIRP_PATCH_AFFINITY=OFF` — disable `GetWindowDisplayAffinity` hook
+- `-DIRP_PATCH_MODULES=OFF` — disable `Module32First/Next` hooks
+- `-DIRP_PATCH_NVD3DUMX=OFF` — disable `nvd3dumx.dll` byte patch
+- `-DIRP_COPY_TO_BIN=OFF` — skip copying built binaries to `bin/`
 
 ## Credits
 
@@ -55,3 +63,4 @@ This produces standalone, statically linked binaries in `bin/` (`IRPatcher.exe` 
 - Tested on Windows 11 with NVIDIA App.
 - The patch is applied in-memory and does not modify any files on disk.
 - The scheduled task runs the patcher at login with highest privileges so the injection works without a UAC prompt each time.
+- On launch, `IRPatcher.exe` makes a single read-only HTTPS request to GitHub's Releases API (`api.github.com`) to check for newer versions and displays a clickable banner if an update is available.

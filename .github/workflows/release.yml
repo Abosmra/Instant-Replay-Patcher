@@ -36,14 +36,15 @@ jobs:
           Write-Output "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          git rev-parse -q --verify "refs/tags/$tag" *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $existingTag = "$(git tag -l "$tag")".Trim()
+          if ($existingTag -eq $tag) {
             Write-Host "Tag $tag already exists — skipping release."
             Write-Output "exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             Write-Host "Preparing release for $tag"
             Write-Output "exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
+          exit 0
 
       - name: Clone Microsoft Detours
         if: steps.version.outputs.exists != 'true'
@@ -55,7 +56,9 @@ jobs:
         shell: pwsh
         run: |
           cmake -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify binary and version metadata
         if: steps.version.outputs.exists != 'true'
@@ -82,10 +85,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
-          $body = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" `
+          $body = (gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" `
             -f tag_name="$tag" `
             -f target_commitish="$env:GITHUB_SHA" `
-            --jq '.body'
+            --jq '.body') -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           @(
             "## IRPatcher $tag"
@@ -99,3 +103,4 @@ jobs:
             --title "IRPatcher $tag" `
             --target "$env:GITHUB_SHA" `
             --notes-file release_notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
